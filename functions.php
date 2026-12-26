@@ -17,30 +17,47 @@ if (!function_exists('CmdPalette_resetConfigCache')) {
 }
 
 if (!function_exists('CmdPalette_configRow')) {
+    /** A missing row (null) can be repaired. A failed query (false) cannot. */
     function CmdPalette_configRow()
     {
         global $db;
         if (!empty($GLOBALS['cmdpalette_config_row_loaded'])) {
-            return $GLOBALS['cmdpalette_config_row'] ?: null;
+            return $GLOBALS['cmdpalette_config_row'];
         }
         $GLOBALS['cmdpalette_config_row_loaded'] = true;
-        $row = false;
         try {
-            $q = $db->query('SELECT * FROM commandpalette_config WHERE id = 1');
-            $row = $q->count() ? $q->first() : false;
+            $q = $db->query('SELECT id, SettingsJson FROM commandpalette_config WHERE id = 1');
+            $row = $q->error() ? false : ($q->first() ?: null);
         } catch (Exception $e) {
             $row = false;
         }
         $GLOBALS['cmdpalette_config_row'] = $row;
 
-        return $row ?: null;
+        return $row;
+    }
+}
+
+if (!function_exists('CmdPalette_settingsRevision')) {
+    function CmdPalette_settingsRevision()
+    {
+        $row = CmdPalette_configRow();
+        if ($row === false) {
+            return null;
+        }
+        if ($row === null) {
+            return 'missing';
+        }
+
+        // Use the stored bytes, including any fields the form does not display.
+        return $row->SettingsJson === null ? 'null' : hash('sha256', $row->SettingsJson);
     }
 }
 
 if (!function_exists('CmdPalette_decodeSettingsJson')) {
     function CmdPalette_decodeSettingsJson($raw)
     {
-        if ($raw === null || $raw === '') {
+        // Match migration's object check. Associative decoding alone also accepts lists.
+        if (!is_string($raw) || substr(ltrim($raw), 0, 1) !== '{') {
             return null;
         }
         $decoded = json_decode((string) $raw, true);
@@ -80,21 +97,9 @@ if (!function_exists('CmdPalette_ensureConfigTable')) {
 if (!function_exists('CmdPalette_seedSettingsIfEmpty')) {
     function CmdPalette_seedSettingsIfEmpty()
     {
-        global $db;
+        require_once __DIR__.'/settings_upgrade.php';
 
-        if ($db->query('SELECT id FROM commandpalette_config WHERE id = 1')->count() > 0) {
-            return true;
-        }
-
-        $defaults = CmdPalette_defaultSettings();
-        $json = json_encode($defaults, JSON_UNESCAPED_SLASHES);
-        if ($json === false) {
-            return false;
-        }
-
-        $db->insert('commandpalette_config', ['id' => 1, 'SettingsJson' => $json]);
-
-        return !$db->error();
+        return CmdPalette_prepareSettings();
     }
 }
 
@@ -112,7 +117,7 @@ if (!function_exists('CmdPalette_defaultShortcuts')) {
 
 if (!function_exists('CmdPalette_normalizeShortcuts')) {
     /**
-     * Merge stored shortcuts with defaults; ensure at least one opener stays enabled.
+     * Merge stored shortcuts with defaults, respecting an explicit opt-out.
      *
      * @return array{ctrl_k:bool,ctrl_slash:bool,custom_enabled:bool,custom_key:string}
      */
@@ -130,13 +135,6 @@ if (!function_exists('CmdPalette_normalizeShortcuts')) {
             $key = $defaults['custom_key'];
         }
         $shortcuts['custom_key'] = $key;
-
-        $anyEnabled = $shortcuts['ctrl_k']
-            || $shortcuts['ctrl_slash']
-            || ($shortcuts['custom_enabled'] && $shortcuts['custom_key'] !== '');
-        if (!$anyEnabled) {
-            $shortcuts['ctrl_k'] = true;
-        }
 
         return $shortcuts;
     }
@@ -205,18 +203,42 @@ if (!function_exists('CmdPalette_normalizeSettings')) {
     function CmdPalette_normalizeSettings(array $decoded)
     {
         if (!isset($decoded['shortcuts']) || !is_array($decoded['shortcuts'])) {
-            $decoded['shortcuts'] = CmdPalette_defaultShortcuts();
+            $legacyEnabled = array_key_exists('shortcut_enabled', $decoded)
+                ? !empty($decoded['shortcut_enabled'])
+                : true;
+            $decoded['shortcuts'] = [
+                'ctrl_k' => $legacyEnabled,
+                'ctrl_slash' => $legacyEnabled,
+                'custom_enabled' => false,
+                'custom_key' => 'p',
+            ];
         }
 
         $decoded['shortcuts'] = CmdPalette_normalizeShortcuts($decoded['shortcuts']);
+        unset($decoded['shortcut_enabled']);
+
         $decoded['enabled'] = !array_key_exists('enabled', $decoded) || !empty($decoded['enabled']);
         $decoded['show_footer_hint'] = !array_key_exists('show_footer_hint', $decoded) || !empty($decoded['show_footer_hint']);
         $decoded['search_prefix'] = CmdPalette_normalizeSearchPrefix($decoded['search_prefix'] ?? 'user:');
+
+        if (!isset($decoded['access_mode']) && isset($decoded['min_permission'])) {
+            $legacyMin = (int) ($decoded['min_permission'] ?? 2);
+            if ($legacyMin <= 1) {
+                $decoded['access_mode'] = 'logged_in';
+                $decoded['permission_ids'] = [];
+            } else {
+                $decoded['access_mode'] = 'permissions';
+                $decoded['permission_ids'] = [$legacyMin];
+            }
+        }
+
         $decoded['access_mode'] = CmdPalette_normalizeAccessMode($decoded['access_mode'] ?? 'permissions');
         $decoded['permission_ids'] = CmdPalette_normalizePermissionIds($decoded['permission_ids'] ?? [2]);
         if ($decoded['access_mode'] === 'permissions' && $decoded['permission_ids'] === []) {
             $decoded['permission_ids'] = [2];
         }
+
+        unset($decoded['min_permission']);
 
         return $decoded;
     }
@@ -234,19 +256,20 @@ if (!function_exists('CmdPalette_getSettings')) {
             return $settings;
         }
 
-        $defaults = CmdPalette_defaultSettings();
-
         $row = CmdPalette_configRow();
         if ($row && isset($row->SettingsJson)) {
             $decoded = CmdPalette_decodeSettingsJson($row->SettingsJson);
             if ($decoded !== null) {
-                $settings = CmdPalette_normalizeSettings(array_merge($defaults, $decoded));
+                $settings = CmdPalette_normalizeSettings($decoded);
 
                 return $settings;
             }
         }
 
-        $settings = CmdPalette_normalizeSettings($defaults);
+        // Only installation and migration can enable defaults for a missing row.
+        $settings = CmdPalette_defaultSettings();
+        $settings['enabled'] = false;
+        $settings['access_mode'] = 'master';
 
         return $settings;
     }
@@ -256,6 +279,10 @@ if (!function_exists('CmdPalette_saveSettings')) {
     function CmdPalette_saveSettings(array $patch)
     {
         $current = CmdPalette_getSettings();
+        $row = CmdPalette_configRow();
+        if (!$row) {
+            return false;
+        }
         if (isset($patch['search_prefix'])) {
             $patch['search_prefix'] = CmdPalette_normalizeSearchPrefix($patch['search_prefix']);
         }
@@ -288,22 +315,23 @@ if (!function_exists('CmdPalette_saveSettings')) {
         }
 
         try {
-            if ($db->query('SELECT id FROM commandpalette_config WHERE id = 1')->count() === 0) {
-                $db->insert('commandpalette_config', ['id' => 1, 'SettingsJson' => $json]);
-            } else {
-                $db->update('commandpalette_config', 1, ['SettingsJson' => $json]);
-            }
-            if ($db->error()) {
+            // Compare the same snapshot used for the form revision and the patch.
+            // MySQL text collations can ignore case and trailing spaces.
+            $write = $db->query('UPDATE commandpalette_config SET SettingsJson = ?
+                WHERE id = 1 AND CAST(SettingsJson AS BINARY) <=> CAST(? AS BINARY)', [$json, $row->SettingsJson]);
+            if ($write->error() || ($write->count() !== 1 && $row->SettingsJson !== $json)) {
                 return false;
             }
         } catch (Exception $e) {
             return false;
+        } finally {
+            CmdPalette_getSettings(true);
         }
 
-        CmdPalette_resetConfigCache();
-        CmdPalette_getSettings(true);
+        // An unchanged save can affect zero rows. Verify it still exists.
+        $saved = CmdPalette_configRow();
 
-        return true;
+        return $saved && $saved->SettingsJson === $json;
     }
 }
 
@@ -322,7 +350,6 @@ if (!function_exists('CmdPalette_invokeSiteBootstrap')) {
         if (function_exists('commandpalette_site_bootstrap')) {
             commandpalette_site_bootstrap();
         } elseif (function_exists('commandpalette_envesko_bootstrap')) {
-            // Undocumented alias used by Envesko production sites only.
             commandpalette_envesko_bootstrap();
         }
     }
@@ -340,7 +367,6 @@ if (!function_exists('CmdPalette_invokeSiteConfig')) {
             return is_array($cfg) ? $cfg : [];
         }
         if (function_exists('commandpalette_envesko_config')) {
-            // Undocumented alias used by Envesko production sites only.
             $cfg = commandpalette_envesko_config();
 
             return is_array($cfg) ? $cfg : [];
@@ -574,7 +600,7 @@ if (!function_exists('CmdPalette_render')) {
   <div class="cmdpalette__panel" role="dialog" aria-modal="true" aria-labelledby="cmdpalette-title">
     <label class="cmdpalette__search-wrap" for="cmdpalette-input">
       <span class="cmdpalette__search-icon" aria-hidden="true"><i class="fa fa-search"></i></span>
-      <input type="search" id="cmdpalette-input" class="cmdpalette__input" autocomplete="off" spellcheck="false" placeholder="<?php echo htmlspecialchars($placeholder, ENT_QUOTES); ?>">
+      <input type="search" id="cmdpalette-input" role="combobox" aria-label="Search commands and users" aria-controls="cmdpalette-list" aria-autocomplete="list" aria-expanded="false" class="cmdpalette__input" autocomplete="off" spellcheck="false" placeholder="<?php echo htmlspecialchars($placeholder, ENT_QUOTES); ?>">
       <kbd class="cmdpalette__hint">Esc</kbd>
     </label>
     <p id="cmdpalette-title" class="cmdpalette__sr-only">Command palette</p>

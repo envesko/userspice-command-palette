@@ -8,19 +8,59 @@ if (!in_array($user->data()->id, $master_account)) {
 
 include 'plugin_info.php';
 
-$cmdPaletteSettings = CmdPalette_getSettings();
-$shortcuts = $cmdPaletteSettings['shortcuts'] ?? CmdPalette_defaultShortcuts();
+// During a plugin update, PHP may still have the previous helpers loaded.
+if (!function_exists('CmdPalette_settingsRevision')) {
+    echo '<div class="alert alert-warning">Reload Configure once the Command Palette update has finished.</div>';
+
+    return;
+}
+
 $errors = $successes = [];
+CmdPalette_getSettings(true);
+$cmdPaletteRevision = CmdPalette_settingsRevision();
+$cmdPaletteConflict = 'Settings changed since this form was opened. Review the current settings before saving again.';
+$cmdPaletteCanRepair = false;
+if ($cmdPaletteRevision === 'missing') {
+    try {
+        $cmdPaletteRegistration = $db->query('SELECT updates FROM us_plugins WHERE plugin = ? AND status = ?', [$plugin_name, 'active'])->first();
+        $cmdPaletteUpdates = $cmdPaletteRegistration ? json_decode((string) $cmdPaletteRegistration->updates, true) : null;
+    } catch (Exception $e) {
+        $cmdPaletteUpdates = null;
+    }
+    if (!is_array($cmdPaletteUpdates)) {
+        $errors[] = 'Could not verify the active registration and update history. Check the database before repairing settings.';
+    } elseif (!in_array(2, $cmdPaletteUpdates)) {
+        $errors[] = 'Settings migration is pending. Keep settings.json, correct any file or database problem and retry the plugin update.';
+    } else {
+        $cmdPaletteCanRepair = true;
+    }
+}
 
 if (Server::get('REQUEST_METHOD') === 'POST') {
     if (!Token::check(Input::get('csrf'))) {
         $errors[] = 'Invalid security token.';
+    } elseif (!isset($_POST['cmdpalette_revision']) || Input::get('cmdpalette_revision') !== $cmdPaletteRevision) {
+        $errors[] = $cmdPaletteConflict;
+    } elseif ($cmdPaletteRevision === 'missing') {
+        if ($cmdPaletteCanRepair && ($_POST['cmdpalette_repair'] ?? '') === '1') {
+            require_once __DIR__.'/settings_upgrade.php';
+            if (function_exists('CmdPalette_insertInitialSettings') && CmdPalette_insertInitialSettings(true)) {
+                $successes[] = 'Settings restored with the palette and user search off. Review access, shortcuts and the search prefix before enabling.';
+            } else {
+                CmdPalette_getSettings(true);
+                $errors[] = CmdPalette_configRow() ? $cmdPaletteConflict : 'Could not restore settings. Check the legacy file and database, then retry.';
+            }
+        } elseif ($cmdPaletteCanRepair) {
+            $errors[] = 'Use Restore disabled settings before editing.';
+        }
+    } elseif (isset($_POST['cmdpalette_repair'])) {
+        $errors[] = $cmdPaletteConflict;
     } else {
         $nextShortcuts = [
             'ctrl_k' => (bool) Input::get('shortcut_ctrl_k'),
             'ctrl_slash' => (bool) Input::get('shortcut_ctrl_slash'),
             'custom_enabled' => (bool) Input::get('shortcut_custom_enabled'),
-            'custom_key' => strtolower(trim((string) Input::get('shortcut_custom_key'))),
+            'custom_key' => strtolower(trim(htmlspecialchars_decode((string) Input::get('shortcut_custom_key'), ENT_QUOTES))),
         ];
 
         if ($nextShortcuts['custom_enabled']) {
@@ -50,13 +90,6 @@ if (Server::get('REQUEST_METHOD') === 'POST') {
 
         if (!$errors) {
             $normalized = CmdPalette_normalizeShortcuts($nextShortcuts);
-            $forcedDefault = !$nextShortcuts['ctrl_k']
-                && !$nextShortcuts['ctrl_slash']
-                && (!$nextShortcuts['custom_enabled'] || $nextShortcuts['custom_key'] === '');
-            if ($forcedDefault) {
-                $successes[] = 'At least one shortcut is required; Ctrl+K was re-enabled.';
-            }
-
             $patch = [
                 'enabled' => (bool) Input::get('enabled'),
                 'access_mode' => $accessMode,
@@ -67,18 +100,43 @@ if (Server::get('REQUEST_METHOD') === 'POST') {
             ];
 
             if (CmdPalette_saveSettings($patch)) {
-                if (!$forcedDefault) {
-                    $successes[] = 'Settings saved.';
-                }
-                $cmdPaletteSettings = CmdPalette_getSettings(true);
-                $shortcuts = $cmdPaletteSettings['shortcuts'];
+                $successes[] = 'Settings saved.';
+            } elseif (CmdPalette_settingsRevision() !== $cmdPaletteRevision) {
+                $errors[] = $cmdPaletteConflict;
             } else {
-                $errors[] = 'Could not save settings.';
+                $errors[] = 'Could not save settings. Check the database and retry.';
             }
         }
     }
 }
 
+$cmdPaletteRevision = CmdPalette_settingsRevision();
+if ($cmdPaletteRevision === null) {
+    echo '<div class="alert alert-danger">Could not read Command Palette settings. Check the database and reload Configure.</div>';
+
+    return;
+}
+if ($cmdPaletteRevision === 'missing') {
+    foreach ($errors as $error) {
+        echo '<div class="alert alert-danger">'.htmlspecialchars($error, ENT_QUOTES).'</div>';
+    }
+    if ($cmdPaletteCanRepair) { ?>
+      <form method="POST" class="alert alert-warning">
+        <?= tokenHere(); ?>
+        <input type="hidden" name="cmdpalette_revision" value="missing">
+        <p>Command Palette settings are missing. The palette and user search are off.</p>
+        <p>If <code>settings.json</code> exists, this action copies its preferences and leaves the file intact.
+          Otherwise, only master accounts get access. Review the settings before enabling the palette.</p>
+        <button type="submit" class="btn btn-primary" name="cmdpalette_repair" value="1">Restore disabled settings</button>
+      </form>
+    <?php } else { ?>
+      <p>The palette and user search are off. Reload Configure after resolving the problem.</p>
+    <?php }
+
+    return;
+}
+$cmdPaletteSettings = CmdPalette_getSettings();
+$shortcuts = $cmdPaletteSettings['shortcuts'];
 $enabledLabels = [];
 if (!empty($shortcuts['ctrl_k'])) {
     $enabledLabels[] = 'Ctrl+K (Cmd+K on Mac)';
@@ -91,7 +149,7 @@ if (!empty($shortcuts['custom_enabled']) && !empty($shortcuts['custom_key'])) {
 }
 $activeShortcutHelp = $enabledLabels
     ? implode(', ', $enabledLabels)
-    : 'Ctrl+K (fallback)';
+    : 'None enabled';
 
 $accessMode = CmdPalette_normalizeAccessMode($cmdPaletteSettings['access_mode'] ?? 'permissions');
 $permissionIds = CmdPalette_normalizePermissionIds($cmdPaletteSettings['permission_ids'] ?? [2]);
@@ -130,6 +188,7 @@ if (!empty($successes)) {
     <div class="col-12 col-lg-7 mb-4">
       <form method="POST">
         <?= tokenHere(); ?>
+        <input type="hidden" name="cmdpalette_revision" value="<?= $cmdPaletteRevision; ?>">
         <div class="card mb-3">
           <div class="card-header"><i class="fa fa-sliders me-1"></i> Behaviour</div>
           <div class="card-body">

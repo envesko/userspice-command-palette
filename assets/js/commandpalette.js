@@ -96,7 +96,8 @@
     }
 
     if (!parts.length) {
-      parts.push(formatShortcutLabel('k'));
+      hint.hidden = true;
+      return;
     }
 
     hint.innerHTML = parts.join(' ') + ' toggle';
@@ -202,6 +203,7 @@
       custom_key: 'p'
     };
     var openers = shortcutMatchers(shortcuts);
+    var showFooterHint = cfg.showFooterHint !== false;
     var footer = root.querySelector('.cmdpalette__footer');
     if (footer && !showFooterHint) {
       footer.hidden = true;
@@ -214,7 +216,6 @@
     var accountManagerRoot = cfg.accountManagerRoot || '';
     var csrf = cfg.csrf || '';
     var searchPrefix = (cfg.searchPrefix || 'user:').toLowerCase();
-    var showFooterHint = cfg.showFooterHint !== false;
     var open = false;
     var filtered = commands.slice();
     var userResults = [];
@@ -225,14 +226,18 @@
     var lastActive = null;
     var defaultPlaceholder = input.getAttribute('placeholder') || 'Type a command or search...';
 
+    function canSearch(query) {
+      return /^[0-9]$/.test(query) || Array.from(query).length >= 2;
+    }
+
     function shouldFetchUsers(q) {
       var parsed = parseUserQuery(q, searchPrefix);
-      return !!searchUrl && parsed.active && parsed.query.length >= 2;
+      return !!searchUrl && parsed.active && canSearch(parsed.query);
     }
 
     function isUserPrefixHint(q) {
       var parsed = parseUserQuery(q, searchPrefix);
-      return parsed.active && parsed.query.length < 2;
+      return parsed.active && !canSearch(parsed.query);
     }
 
     function renderUserPrefixHint() {
@@ -260,7 +265,7 @@
       }
       var parsed = parseUserQuery(q != null ? q : input.value, searchPrefix);
       if (!filtered.length) {
-        if (parsed.active && parsed.query.length < 2) {
+        if (parsed.active && !canSearch(parsed.query)) {
           empty.hidden = true;
           return;
         }
@@ -280,6 +285,7 @@
     }
 
     function renderList() {
+      input.removeAttribute('aria-activedescendant');
       if (isUserPrefixHint(input.value)) {
         renderUserPrefixHint();
         return;
@@ -304,6 +310,7 @@
 
         var li = document.createElement('li');
         li.className = 'cmdpalette__item' + (idx === activeIndex ? ' is-active' : '');
+        li.id = 'cmdpalette-option-' + idx;
         li.setAttribute('role', 'option');
         li.setAttribute('aria-selected', idx === activeIndex ? 'true' : 'false');
         li.dataset.href = cmd.href;
@@ -325,6 +332,9 @@
       });
 
       var activeEl = list.querySelector('.cmdpalette__item.is-active');
+      if (activeEl) {
+        input.setAttribute('aria-activedescendant', activeEl.id);
+      }
       if (activeEl && typeof activeEl.scrollIntoView === 'function') {
         activeEl.scrollIntoView({ block: 'nearest' });
       }
@@ -390,64 +400,21 @@
     }
 
     function filterCommands(q) {
-      var nq = normalize(q);
-      var parsed = parseUserQuery(q, searchPrefix);
-
-      if (!nq) {
-        userResults = [];
-        userSearchLoading = false;
-        searchSeq++;
-        if (searchTimer) {
-          clearTimeout(searchTimer);
-          searchTimer = null;
-        }
-        filtered = commands.slice();
-        activeIndex = 0;
-        renderList();
-        return;
-      }
-
-      if (parsed.active) {
-        if (parsed.query.length < 2) {
-          userResults = [];
-          userSearchLoading = false;
-          searchSeq++;
-          if (searchTimer) {
-            clearTimeout(searchTimer);
-            searchTimer = null;
-          }
-          filtered = [];
-          activeIndex = 0;
-          renderList();
-          return;
-        }
-
-        userSearchLoading = true;
-        filtered = userResults.slice();
-        activeIndex = 0;
-        renderList();
-
-        if (searchTimer) {
-          clearTimeout(searchTimer);
-        }
+      // Invalidate the old response and selection immediately, before the debounce.
+      searchSeq++;
+      clearTimeout(searchTimer);
+      userResults = [];
+      userSearchLoading = shouldFetchUsers(q);
+      applyFilter(q);
+      if (userSearchLoading) {
         searchTimer = setTimeout(function () {
           fetchUserSearch(q).then(function () {
-            applyFilter(input.value);
+            if (input.value === q && open) {
+              applyFilter(q);
+            }
           });
         }, 200);
-        return;
       }
-
-      userResults = [];
-      userSearchLoading = false;
-      searchSeq++;
-      if (searchTimer) {
-        clearTimeout(searchTimer);
-        searchTimer = null;
-      }
-      filtered = filterStaticCommands(commands, q);
-      activeIndex = 0;
-      renderList();
     }
 
     function navigate(href) {
@@ -472,11 +439,12 @@
         return;
       }
       open = true;
-      lastActive = document.activeElement;
+      if (root.hidden) lastActive = document.activeElement;
+      input.setAttribute('aria-expanded', 'true');
       root.hidden = false;
       root.setAttribute('aria-hidden', 'false');
       requestAnimationFrame(function () {
-        root.classList.add('is-open');
+        if (open) root.classList.add('is-open');
       });
       input.value = '';
       input.placeholder = defaultPlaceholder;
@@ -490,12 +458,15 @@
         return;
       }
       open = false;
+      clearTimeout(searchTimer);
+      searchSeq++;
+      input.setAttribute('aria-expanded', 'false');
       root.classList.remove('is-open');
       root.setAttribute('aria-hidden', 'true');
       document.removeEventListener('keydown', onKeydown, true);
       var done = false;
       function finish() {
-        if (done) {
+        if (done || open) {
           return;
         }
         done = true;
