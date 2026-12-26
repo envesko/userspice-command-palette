@@ -51,7 +51,9 @@ and reapply your changes. Reload forms opened before the upgrade.
 ### Recover missing settings
 
 If migration 2 finished but the settings row is missing, the palette and its
-built-in search stay off. Sign in with a master account and open **Configure**.
+built-in search stay off, even after deactivation and reactivation. **Delete**
+removes the settings and migration history. To recover settings, sign in with
+a master account and open **Configure**.
 
 1. Back up any remaining `settings.json`. It may be older than the lost settings.
 2. Click **Restore disabled settings**. This copies preferences from the file

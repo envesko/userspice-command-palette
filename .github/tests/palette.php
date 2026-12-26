@@ -32,12 +32,22 @@ function tokenHere()
 $sitePlugin = $abs_us_root.'/usersc/plugins/commandpalette';
 $pluginsIni = dirname($sitePlugin).'/plugins.ini.php';
 if ($worker) {
-    if ($argv[2] === 'activate') {
-        // Stock 6.2.1 persists Active before including all three lifecycle scripts.
-        $usplugins = ['other' => 1, 'commandpalette' => 1];
+    $actions = ['activate' => 1, 'deactivate' => 2, 'delete' => 0];
+    if (isset($actions[$argv[2]])) {
+        // Stock 6.2.1 sets both statuses before including the plugin scripts.
+        $action = $argv[2];
+        $usplugins = ['other' => 1, 'commandpalette' => $actions[$action]];
+        sql("UPDATE us_plugins SET status = ? WHERE plugin = 'commandpalette'", [$action === 'activate' ? 'active' : 'uninstalled']);
         write_php_ini($usplugins, $pluginsIni);
-        installPlugin();
-        exit('activated');
+        if ($action === 'activate') {
+            installPlugin();
+            exit('activated');
+        }
+        lifecycle('uninstall');
+        if ($action === 'delete') {
+            lifecycle('delete');
+        }
+        exit;
     }
     if ($argv[2] === 'migrate') {
         lifecycle('migrate');
@@ -115,6 +125,16 @@ function paletteUpdates()
     $row = sql("SELECT updates FROM us_plugins WHERE plugin = 'commandpalette'")->first();
 
     return array_map('intval', json_decode($row->updates, true, 512, JSON_THROW_ON_ERROR));
+}
+
+function reactivatePalette()
+{
+    $query = "SELECT id, updates FROM us_plugins WHERE plugin = 'commandpalette'";
+    $before = sql($query)->results(true);
+    check(paletteRequest('deactivate') === ['', ''] && !pluginActive('commandpalette'), 'Deactivate the plugin');
+    check(sql($query)->results(true) === $before, 'Deactivation preserves the registration and migration history');
+    check(paletteRequest('activate') === ['activated', ''] && pluginActive('commandpalette'), 'Reactivate the plugin');
+    check(sql($query)->results(true) === $before, 'Reactivation keeps the same registration and migration history');
 }
 
 function checkPaletteChoices($settings, $prefix)
@@ -301,6 +321,9 @@ $edit = paletteForm() + $fallback;
 sql('DELETE FROM commandpalette_config');
 check(str_contains(paletteConfigure($edit), 'Settings changed') && !sql('SELECT id FROM commandpalette_config')->count(),
     'A save cannot recreate a deleted row');
+reactivatePalette();
+check(!sql('SELECT id FROM commandpalette_config')->count() && str_contains(paletteConfigure(), 'Restore disabled settings'),
+    'Reactivation without a file offers repair instead of enabling defaults');
 paletteSearch('7', 1, 'fixture', 403);
 check(str_contains(paletteConfigure($repair), 'Settings restored'), 'Repair a completed migration without a file');
 $restored = paletteStoredSettings();
@@ -324,11 +347,23 @@ paletteSearch('7', 1, 'fixture', 403);
 sql('RENAME TABLE unavailable TO commandpalette_config');
 echo "PASS Atomic comparison, byte-only change and unavailable storage\n";
 
+check(file_put_contents($legacy, $oldJson) !== false, 'Stage a leftover file before reactivation');
+reactivatePalette();
+check(sql('SELECT SettingsJson FROM commandpalette_config')->first()->SettingsJson === $changed, 'Keep the existing policy byte for byte');
 sql('DELETE FROM commandpalette_config');
-check(file_put_contents($legacy, $oldJson) !== false, 'Stage a leftover file after row loss');
+reactivatePalette();
+check(!sql('SELECT id FROM commandpalette_config')->count() && file_get_contents($legacy) === $oldJson,
+    'Reactivation cannot import or retire a stale policy after migration 2');
+paletteSearch('7', 77, 'fixture', 403);
 check(str_contains(paletteConfigure($repair), 'Settings restored'), 'Recover a completed migration from a leftover file');
 checkPaletteChoices(paletteStoredSettings(), 'member:');
 check(!paletteStoredSettings()['enabled'] && file_get_contents($legacy) === $oldJson && paletteUpdates() === [1, 2],
     'Keep restored preferences disabled, the file intact and both migration markers');
 paletteSearch('7', 1, 'fixture', 403);
 echo "PASS Disabled recovery preserves legacy choices and source bytes\n";
+
+check(paletteRequest('deactivate') === ['', ''] && paletteRequest('delete') === ['', ''], 'Delete the inactive plugin');
+check(!sql("SELECT id FROM us_plugins WHERE plugin = 'commandpalette'")->count()
+    && !sql("SHOW TABLES LIKE 'commandpalette_config'")->count() && !file_exists($legacy),
+    'Delete removes the registration, settings table and leftover file');
+echo "PASS Reactivation preserves migration history and requires disabled repair after row loss. Delete removes plugin data\n";

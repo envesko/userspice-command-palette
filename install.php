@@ -8,16 +8,22 @@ if (in_array($user->data()->id, $master_account)) {
     require_once __DIR__.'/functions.php';
     require_once __DIR__.'/settings_upgrade.php';
     $cmdPaletteInstallError = null;
-    if (!CmdPalette_prepareSettings()) {
+    // The manager also calls install on reactivation. After step 2 only Configure may restore a lost row.
+    $cmdPaletteRegistration = $db->query('SELECT updates FROM us_plugins WHERE plugin = ?', [$plugin_name])->first();
+    $cmdPaletteUpdates = $cmdPaletteRegistration && $cmdPaletteRegistration->updates != ''
+        ? json_decode($cmdPaletteRegistration->updates, true) : [];
+    if ($db->error() || !is_array($cmdPaletteUpdates)) {
+        $cmdPaletteInstallError = 'Command Palette could not read its update history. Check the database, then activate again.';
+    } elseif (!in_array(2, $cmdPaletteUpdates) && !CmdPalette_prepareSettings()) {
         $cmdPaletteInstallError = 'Command Palette could not prepare its settings. Check the legacy file and database, then activate again.';
-    } elseif ($db->query('SELECT id FROM us_plugins WHERE plugin = ?', [$plugin_name])->count() > 0) {
-        err($plugin_name.' has already been installed!');
-    } elseif ($db->error() || !$db->insert('us_plugins', ['plugin' => $plugin_name, 'status' => 'installed'])) {
-        $cmdPaletteInstallError = 'Command Palette could not register. Check the database, then activate again.';
-        logger($user->data()->id, 'USPlugins', 'Failed to install plugin, Error: '.$db->errorString());
-    } else {
-        err($plugin_name.' installed');
-        logger($user->data()->id, 'USPlugins', $plugin_name.' installed');
+    } elseif (!$cmdPaletteRegistration) {
+        if (!$db->insert('us_plugins', ['plugin' => $plugin_name, 'status' => 'installed'])) {
+            $cmdPaletteInstallError = 'Command Palette could not register. Check the database, then activate again.';
+            logger($user->data()->id, 'USPlugins', 'Failed to install plugin, Error: '.$db->errorString());
+        } else {
+            err($plugin_name.' installed');
+            logger($user->data()->id, 'USPlugins', $plugin_name.' installed');
+        }
     }
 
     if ($cmdPaletteInstallError !== null) {
