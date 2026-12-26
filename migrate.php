@@ -1,37 +1,51 @@
 <?php
-// Numbered migrations, applied after a Spice Shaker update (and on activation).
-// Applied state is tracked in us_plugins.updates so each runs once.
 
-include 'plugin_info.php';
-if (in_array($user->data()->id, $master_account) && pluginActive($plugin_name, true)) {
-    $count = 0;
-    $db = DB::getInstance();
+include __DIR__.'/plugin_info.php';
+if (!in_array($user->data()->id, $master_account) || !pluginActive($plugin_name, true)) {
+    return;
+}
 
-    global $abs_us_root, $us_url_root;
-    require_once $abs_us_root.$us_url_root.'usersc/plugins/'.$plugin_name.'/functions.php';
+$db = DB::getInstance();
+require_once __DIR__.'/functions.php';
+require_once __DIR__.'/settings_upgrade.php';
+$registration = $db->query('SELECT id, updates FROM us_plugins WHERE plugin = ?', [$plugin_name])->first();
+$updates = $registration && $registration->updates != '' ? json_decode($registration->updates, true) : [];
+if (!$registration || !is_array($updates)) {
+    usError('Command Palette could not read its update history.');
 
-    $checkQ = $db->query('SELECT id, updates FROM us_plugins WHERE plugin = ?', [$plugin_name]);
-    if ($checkQ->count() > 0) {
-        $check = $checkQ->first();
-        $existing = ($check->updates == '') ? [] : json_decode($check->updates);
+    return;
+}
 
-        if (!in_array(1, $existing)) {
-            if (function_exists('CmdPalette_ensureConfigTable')) {
-                CmdPalette_ensureConfigTable();
-            }
-            if (function_exists('CmdPalette_seedSettingsIfEmpty')) {
-                CmdPalette_seedSettingsIfEmpty();
-            }
-            $existing[] = 1;
-            ++$count;
-        }
+if (!in_array(2, $updates)) {
+    if (!CmdPalette_prepareSettings()) {
+        usError('Command Palette could not verify its settings. Check the legacy file and database, then retry the update.');
 
-        $new = json_encode($existing);
-        $db->update('us_plugins', $check->id, ['updates' => $new, 'last_check' => date('Y-m-d H:i:s')]);
-        if (!$db->error()) {
-            logger($user->data()->id, 'Migrations', "$count migration(s) triggered for $plugin_name");
-        } else {
-            logger($user->data()->id, 'USPlugins', 'Failed to save updates, Error: '.$db->errorString());
-        }
+        return;
     }
+    // The conversion includes step 1 for sites upgrading directly from JSON.
+    if (!in_array(1, $updates)) {
+        $updates[] = 1;
+    }
+    $updates[] = 2;
+    $json = json_encode($updates);
+    if (!$db->update('us_plugins', $registration->id, ['updates' => $json, 'last_check' => date('Y-m-d H:i:s')])) {
+        usError('Command Palette settings are stored but the update could not be recorded. Retry the update.');
+
+        return;
+    }
+    $saved = $db->query('SELECT updates FROM us_plugins WHERE id = ?', [$registration->id])->first();
+    if (!$saved || $saved->updates !== $json) {
+        usError('Command Palette could not verify its update history. Retry the update.');
+
+        return;
+    }
+    // Only retire the exact legacy file imported by this request, never an unrelated leftover.
+    if (isset($GLOBALS['cmdpalette_imported_json'])) {
+        $path = __DIR__.'/settings.json';
+        if (!is_link($path) && @file_get_contents($path) === $GLOBALS['cmdpalette_imported_json'] && !@unlink($path)) {
+            usError('Command Palette saved the settings. The old settings file could not be removed and will be ignored.');
+        }
+        unset($GLOBALS['cmdpalette_imported_json']);
+    }
+    logger($user->data()->id, 'Migrations', 'Command Palette settings migration completed.');
 }

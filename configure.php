@@ -20,7 +20,7 @@ if (Server::get('REQUEST_METHOD') === 'POST') {
             'ctrl_k' => (bool) Input::get('shortcut_ctrl_k'),
             'ctrl_slash' => (bool) Input::get('shortcut_ctrl_slash'),
             'custom_enabled' => (bool) Input::get('shortcut_custom_enabled'),
-            'custom_key' => strtolower(trim((string) Input::get('shortcut_custom_key'))),
+            'custom_key' => strtolower(trim(htmlspecialchars_decode((string) Input::get('shortcut_custom_key'), ENT_QUOTES))),
         ];
 
         if ($nextShortcuts['custom_enabled']) {
@@ -50,13 +50,6 @@ if (Server::get('REQUEST_METHOD') === 'POST') {
 
         if (!$errors) {
             $normalized = CmdPalette_normalizeShortcuts($nextShortcuts);
-            $forcedDefault = !$nextShortcuts['ctrl_k']
-                && !$nextShortcuts['ctrl_slash']
-                && (!$nextShortcuts['custom_enabled'] || $nextShortcuts['custom_key'] === '');
-            if ($forcedDefault) {
-                $successes[] = 'At least one shortcut is required; Ctrl+K was re-enabled.';
-            }
-
             $patch = [
                 'enabled' => (bool) Input::get('enabled'),
                 'access_mode' => $accessMode,
@@ -67,9 +60,7 @@ if (Server::get('REQUEST_METHOD') === 'POST') {
             ];
 
             if (CmdPalette_saveSettings($patch)) {
-                if (!$forcedDefault) {
-                    $successes[] = 'Settings saved.';
-                }
+                $successes[] = 'Settings saved.';
                 $cmdPaletteSettings = CmdPalette_getSettings(true);
                 $shortcuts = $cmdPaletteSettings['shortcuts'];
             } else {
@@ -91,7 +82,7 @@ if (!empty($shortcuts['custom_enabled']) && !empty($shortcuts['custom_key'])) {
 }
 $activeShortcutHelp = $enabledLabels
     ? implode(', ', $enabledLabels)
-    : 'Ctrl+K (fallback)';
+    : 'None enabled';
 
 $accessMode = CmdPalette_normalizeAccessMode($cmdPaletteSettings['access_mode'] ?? 'permissions');
 $permissionIds = CmdPalette_normalizePermissionIds($cmdPaletteSettings['permission_ids'] ?? [2]);

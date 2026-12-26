@@ -14,6 +14,10 @@ if (in_array($user->data()->id, $master_account)) {
         // fail silent on delete
     }
 
+    $settingsPath = $abs_us_root.$us_url_root.'usersc/plugins/'.$plugin_name.'/settings.json';
+    if (is_file($settingsPath)) {
+        @unlink($settingsPath);
+    }
 
     logger($user->data()->id, 'USPlugins', $plugin_name.' deleted (config removed)');
 }
