@@ -44,6 +44,25 @@ The same access rules apply to the palette and its built-in user search. Anyone
 granted access can search usernames, IDs and email addresses. Review the audience
 before choosing **Any logged-in user**.
 
+Configure checks the exact stored preferences on save. If someone else saves,
+an upgrade imports settings, or the row disappears, review the current settings
+and reapply your changes. Reload forms opened before the upgrade.
+
+### Recover missing settings
+
+If migration 2 finished but the settings row is missing, the palette and its
+built-in search stay off. Sign in with a master account and open **Configure**.
+
+1. Back up any remaining `settings.json`. It may be older than the lost settings.
+2. Click **Restore disabled settings**. This copies preferences from the file
+   and leaves it intact. Without a file, access starts at master only.
+3. Check access, permissions, shortcuts and the search prefix. Only check
+   **Enable the command palette** and save when the audience is correct.
+
+If the database cannot be read, fix it before retrying. If a legacy file
+cannot be read or imported, keep the original and correct it before trying
+again. A pending migration needs an update retry as described below.
+
 ## Upgrading to 1.1.0 beta
 
 1. Back up the `commandpalette_config` table and any legacy `settings.json`. Keep
@@ -78,8 +97,18 @@ Set `US_TEST_SOURCE` to the UserSpice root and `US_TEST_PORT` to a nonstandard
 loopback port. Use `US_TEST_USER` and `US_TEST_PASSWORD` for a disposable test
 account that can create, use and drop `us_plugin_test_*` schemas and triggers.
 The test creates a temporary site and uses synthetic records.
-Run `python3 .github/tests/browser.py` with the local Chromium image described
-in that file for keyboard, focus and layout checks.
+
+For keyboard, focus and layout checks, run these commands from the repository
+root with Docker and Python 3. The build downloads Debian and Chromium. Each
+headless test runs offline with a read-only synthetic page.
+
+```sh
+docker build -t commandpalette-tests:chromium - < .github/tests/browser.Dockerfile
+python3 .github/tests/browser.py
+```
+
+To use a different local tag, build with that tag and set
+`CMDPALETTE_BROWSER_IMAGE` to it when running the script.
 
 ## Developer API
 

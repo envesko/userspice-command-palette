@@ -17,23 +17,39 @@ if (!function_exists('CmdPalette_resetConfigCache')) {
 }
 
 if (!function_exists('CmdPalette_configRow')) {
+    /** A missing row (null) can be repaired. A failed query (false) cannot. */
     function CmdPalette_configRow()
     {
         global $db;
         if (!empty($GLOBALS['cmdpalette_config_row_loaded'])) {
-            return $GLOBALS['cmdpalette_config_row'] ?: null;
+            return $GLOBALS['cmdpalette_config_row'];
         }
         $GLOBALS['cmdpalette_config_row_loaded'] = true;
-        $row = false;
         try {
-            $q = $db->query('SELECT * FROM commandpalette_config WHERE id = 1');
-            $row = $q->count() ? $q->first() : false;
+            $q = $db->query('SELECT id, SettingsJson FROM commandpalette_config WHERE id = 1');
+            $row = $q->error() ? false : ($q->first() ?: null);
         } catch (Exception $e) {
             $row = false;
         }
         $GLOBALS['cmdpalette_config_row'] = $row;
 
-        return $row ?: null;
+        return $row;
+    }
+}
+
+if (!function_exists('CmdPalette_settingsRevision')) {
+    function CmdPalette_settingsRevision()
+    {
+        $row = CmdPalette_configRow();
+        if ($row === false) {
+            return null;
+        }
+        if ($row === null) {
+            return 'missing';
+        }
+
+        // Use the stored bytes, including any fields the form does not display.
+        return $row->SettingsJson === null ? 'null' : hash('sha256', $row->SettingsJson);
     }
 }
 
@@ -263,6 +279,10 @@ if (!function_exists('CmdPalette_saveSettings')) {
     function CmdPalette_saveSettings(array $patch)
     {
         $current = CmdPalette_getSettings();
+        $row = CmdPalette_configRow();
+        if (!$row) {
+            return false;
+        }
         if (isset($patch['search_prefix'])) {
             $patch['search_prefix'] = CmdPalette_normalizeSearchPrefix($patch['search_prefix']);
         }
@@ -295,22 +315,23 @@ if (!function_exists('CmdPalette_saveSettings')) {
         }
 
         try {
-            // Installation and migration own the first insert. Never replace a pending import.
-            if (!$db->update('commandpalette_config', 1, ['SettingsJson' => $json])) {
-                return false;
-            }
-            $saved = $db->query('SELECT SettingsJson FROM commandpalette_config WHERE id = 1')->first();
-            if (!$saved || $saved->SettingsJson !== $json) {
+            // Compare the same snapshot used for the form revision and the patch.
+            // MySQL text collations can ignore case and trailing spaces.
+            $write = $db->query('UPDATE commandpalette_config SET SettingsJson = ?
+                WHERE id = 1 AND CAST(SettingsJson AS BINARY) <=> CAST(? AS BINARY)', [$json, $row->SettingsJson]);
+            if ($write->error() || ($write->count() !== 1 && $row->SettingsJson !== $json)) {
                 return false;
             }
         } catch (Exception $e) {
             return false;
+        } finally {
+            CmdPalette_getSettings(true);
         }
 
-        CmdPalette_resetConfigCache();
-        CmdPalette_getSettings(true);
+        // An unchanged save can affect zero rows. Verify it still exists.
+        $saved = CmdPalette_configRow();
 
-        return true;
+        return $saved && $saved->SettingsJson === $json;
     }
 }
 

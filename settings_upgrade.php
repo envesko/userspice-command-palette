@@ -34,7 +34,6 @@ function CmdPalette_upgradeValues(array $decoded)
 function CmdPalette_prepareSettings()
 {
     global $db;
-    $started = false;
     try {
         if ($db->inTransaction() || !CmdPalette_ensureConfigTable()) {
             return false;
@@ -47,7 +46,21 @@ function CmdPalette_prepareSettings()
             // Never overwrite a saved row with an old file, even if cleanup failed.
             return is_object(json_decode((string) $row->SettingsJson));
         }
+    } catch (Throwable $e) {
+        return false;
+    }
 
+    return CmdPalette_insertInitialSettings(false);
+}
+
+function CmdPalette_insertInitialSettings(bool $repair)
+{
+    global $db;
+    $started = false;
+    try {
+        if ($db->inTransaction()) {
+            return false;
+        }
         $path = __DIR__.'/settings.json';
         $legacy = [];
         if (file_exists($path) || is_link($path)) {
@@ -60,7 +73,17 @@ function CmdPalette_prepareSettings()
             }
             $legacy = json_decode($contents, true);
         }
-        $json = json_encode(CmdPalette_upgradeValues($legacy), JSON_UNESCAPED_SLASHES);
+        $settings = CmdPalette_upgradeValues($legacy);
+        if ($repair) {
+            // A leftover file may be older than the lost policy. Require a separate
+            // review and save even when the file explicitly enabled the palette.
+            $settings['enabled'] = false;
+            if (!isset($contents)) {
+                $settings['access_mode'] = 'master';
+            }
+        }
+        $json = json_encode($settings, JSON_UNESCAPED_SLASHES);
+        // A plain primary-key insert protects a repair racing another writer.
         $started = $db->beginTransaction();
         if (!$started || $json === false || !$db->insert('commandpalette_config', ['id' => 1, 'SettingsJson' => $json])) {
             return false;
@@ -71,7 +94,7 @@ function CmdPalette_prepareSettings()
         }
         // Refresh both the row cache and the normalized settings read before migration.
         CmdPalette_getSettings(true);
-        if (isset($contents)) {
+        if (!$repair && isset($contents)) {
             $GLOBALS['cmdpalette_imported_json'] = $contents;
         }
 

@@ -16,6 +16,19 @@ class Token
     }
 }
 
+class Server
+{
+    public static function get($key)
+    {
+        return $_SERVER[$key];
+    }
+}
+
+function tokenHere()
+{
+    return '<input type="hidden" name="csrf" value="fixture">';
+}
+
 $sitePlugin = $abs_us_root.'/usersc/plugins/commandpalette';
 $pluginsIni = dirname($sitePlugin).'/plugins.ini.php';
 if ($worker) {
@@ -29,6 +42,13 @@ if ($worker) {
     if ($argv[2] === 'migrate') {
         lifecycle('migrate');
         exit(json_encode($notices ?? []));
+    }
+    if ($argv[2] === 'configure') {
+        $user->id = (int) $argv[3];
+        $_POST = json_decode($argv[4], true, 512, JSON_THROW_ON_ERROR);
+        $_SERVER['REQUEST_METHOD'] = $_POST ? 'POST' : 'GET';
+        lifecycle('configure');
+        exit;
     }
     $user->id = (int) $argv[4];
     $_GET = ['token' => $argv[5], 'q' => $argv[3]];
@@ -72,6 +92,22 @@ function paletteStoredSettings()
     check(count($rows) === 1, 'Expected one stored settings row');
 
     return json_decode($rows[0]->SettingsJson, true, 512, JSON_THROW_ON_ERROR);
+}
+
+function paletteConfigure(array $post = [], $userId = 1)
+{
+    [$body, $errors] = paletteRequest('configure', (string) $userId, json_encode($post));
+    check($errors === '', "Configure emitted errors: $errors");
+
+    return $body;
+}
+
+function paletteForm()
+{
+    $html = paletteConfigure();
+    check(preg_match('/name="cmdpalette_revision" value="([^"]+)"/', $html, $matches), 'Configure has a revision');
+
+    return ['csrf' => 'fixture', 'cmdpalette_revision' => $matches[1]];
 }
 
 function paletteUpdates()
@@ -244,3 +280,55 @@ check(unlink($legacy), 'Simulate missing storage with no remaining file');
 check(!CmdPalette_getSettings(true)['enabled'], 'Missing settings cannot enable defaults');
 paletteSearch('7', 1, 'fixture', 403);
 echo "PASS UserSpice permissions, sign-in, token, disabled and invalid settings checks\n";
+
+// Configure, migration and the parser each run in a separate PHP process.
+sql('CREATE TABLE permissions (id INT PRIMARY KEY, name VARCHAR(100))');
+sql("INSERT INTO permissions VALUES (2, 'Admin'), (7, 'Team')");
+$repair = paletteForm() + ['cmdpalette_repair' => '1', 'enabled' => '1', 'access_mode' => 'logged_in'];
+check(str_contains(paletteConfigure($repair, 77), 'Access denied.'), 'Only a master may repair settings');
+check(str_contains(paletteConfigure(['csrf' => 'invalid'] + $repair), 'Invalid security token.'), 'Repair requires CSRF');
+check(!sql('SELECT id FROM commandpalette_config')->count(), 'Rejected repairs leave storage empty');
+check(file_put_contents($legacy, $oldJson) !== false, 'Stage residual policy');
+sql("UPDATE us_plugins SET updates = '[1]' WHERE plugin = 'commandpalette'");
+check(str_contains(paletteConfigure($repair), 'migration is pending') && !sql('SELECT id FROM commandpalette_config')->count(),
+    'Repair must not preempt a pending import');
+check(paletteRequest('migrate') === ['[]', ''] && paletteUpdates() === [1, 2], 'Import the pending policy');
+check(str_contains(paletteConfigure($repair), 'Settings changed') && !file_exists($legacy), 'Reject an old repair after import');
+$fallback = ['csrf' => 'fixture', 'enabled' => '1', 'access_mode' => 'logged_in', 'search_prefix' => 'old:'];
+check(str_contains(paletteConfigure($fallback), 'Settings changed'), 'Reject a pre-upgrade fallback form without a revision');
+checkPaletteChoices(paletteStoredSettings(), 'member:');
+$edit = paletteForm() + $fallback;
+sql('DELETE FROM commandpalette_config');
+check(str_contains(paletteConfigure($edit), 'Settings changed') && !sql('SELECT id FROM commandpalette_config')->count(),
+    'A save cannot recreate a deleted row');
+paletteSearch('7', 1, 'fixture', 403);
+check(str_contains(paletteConfigure($repair), 'Settings restored'), 'Repair a completed migration without a file');
+$restored = paletteStoredSettings();
+check(!$restored['enabled'] && $restored['access_mode'] === 'master', 'Repair ignores enable and audience fields');
+paletteSearch('7', 1, 'fixture', 403);
+check(str_contains(paletteConfigure(paletteForm() + $fallback), 'Settings saved.'), 'Enable only after reviewing the new form');
+check(array_column(paletteSearch('7', 88), 'id') === [7], 'Search available after explicit enable');
+echo "PASS Master-only repair, CSRF, pending import, stale forms, disabled search and explicit enable\n";
+
+// Change only the stored bytes after reading the row. The normalized form is identical.
+$form = paletteForm();
+CmdPalette_getSettings(true);
+$changed = CmdPalette_configRow()->SettingsJson.' ';
+sql('UPDATE commandpalette_config SET SettingsJson = ?', [$changed]);
+check(!CmdPalette_saveSettings(['enabled' => false]), 'Compare the exact snapshot again at write time');
+check(str_contains(paletteConfigure($form + $edit), 'Settings changed'), 'Revision includes trailing whitespace');
+check(sql('SELECT SettingsJson FROM commandpalette_config')->first()->SettingsJson === $changed, 'Keep the newer bytes');
+sql('RENAME TABLE commandpalette_config TO unavailable');
+check(str_contains(paletteConfigure(), 'Could not read Command Palette settings'), 'Report a read failure separately');
+paletteSearch('7', 1, 'fixture', 403);
+sql('RENAME TABLE unavailable TO commandpalette_config');
+echo "PASS Atomic comparison, byte-only change and unavailable storage\n";
+
+sql('DELETE FROM commandpalette_config');
+check(file_put_contents($legacy, $oldJson) !== false, 'Stage a leftover file after row loss');
+check(str_contains(paletteConfigure($repair), 'Settings restored'), 'Recover a completed migration from a leftover file');
+checkPaletteChoices(paletteStoredSettings(), 'member:');
+check(!paletteStoredSettings()['enabled'] && file_get_contents($legacy) === $oldJson && paletteUpdates() === [1, 2],
+    'Keep restored preferences disabled, the file intact and both migration markers');
+paletteSearch('7', 1, 'fixture', 403);
+echo "PASS Disabled recovery preserves legacy choices and source bytes\n";

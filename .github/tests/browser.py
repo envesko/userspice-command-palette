@@ -1,5 +1,6 @@
 """Run from the plugin root. Chromium gets only a read-only, synthetic page and no network."""
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -142,7 +143,8 @@ def test(page, width, enabled, hints):
     result = subprocess.run([
         "docker", "run", "--rm", "--pull=never", "--network", "none",
         "--mount", f"type=bind,source={page},target=/tmp/palette.html,readonly",
-        "envesko-pilot:browser", f"--window-size={width},844", "--virtual-time-budget=5000",
+        os.environ.get("CMDPALETTE_BROWSER_IMAGE", "commandpalette-tests:chromium"),
+        f"--window-size={width},844", "--virtual-time-budget=5000",
         "file:///tmp/palette.html",
     ], capture_output=True, text=True, timeout=45)
     case = f"width={width} shortcuts={enabled} hints={hints}"
