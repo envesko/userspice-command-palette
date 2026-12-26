@@ -150,6 +150,11 @@
   font-size: 0.9rem;
 }
 
+.cmdpalette[hidden],
+.cmdpalette__footer[hidden] {
+  display: none;
+}
+
 .cmdpalette__footer {
   display: flex;
   flex-wrap: wrap;

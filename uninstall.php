@@ -5,7 +5,7 @@ if (in_array($user->data()->id, $master_account)) {
     $db = DB::getInstance();
     include 'plugin_info.php';
 
-    $db->query('DELETE FROM us_plugins WHERE plugin = ?', [$plugin_name]);
+    // UserSpice marks the registration inactive before this hook. Keep its migration history until Delete.
     deRegisterHooks($plugin_name);
     if (!$db->error()) {
         err($plugin_name.' uninstalled');
